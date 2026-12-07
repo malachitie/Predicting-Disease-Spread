@@ -1,0 +1,328 @@
+```{r}
+library("tidymodels")
+train_features <- read.csv("dengue_features_train.csv") |>
+  mutate(week_start_date = as.Date(as.character(week_start_date))) |>
+  mutate(year_week = paste(year, weekofyear, sep = "_"))
+train_labels <- read.csv("dengue_labels_train.csv") |>
+  mutate(year_week = paste(year, weekofyear, sep = "_"))
+
+
+glimpse(train_features)
+glimpse(train_labels)
+```
+
+To remove the NAs, since this dataset are timescaled, we can fill in any missing values with the value up until that point
+
+```{r}
+colSums(is.na(train_features))
+
+for (col in 1:ncol(train_features)) {
+  for (row in 2:nrow(train_features)) {
+    if (is.na(train_features[row, col])) {
+      train_features[row, col] <- train_features[row - 1, col]
+    }
+  }
+}
+
+colSums(is.na(train_features))
+```
+
+```{r}
+# Separate data for San Juan
+sj_train_features <- subset(train_features, city == "sj")
+sj_train_labels <- subset(train_labels, city == "sj")
+
+# Separate data for Iquitos
+iq_train_features <- subset(train_features, city == "iq")
+iq_train_labels <- subset(train_labels, city == "iq")
+
+glimpse(iq_train_labels)
+```
+
+plotting the first feature, vegetation index over time "ndvi_ne"
+
+```{r}
+ggplot(data = sj_train_features, 
+       aes(x = as.Date(week_start_date), y = ndvi_ne)) +
+  geom_line() +
+  labs(title = "Vegetation Index over Time") +
+  theme_minimal()
+```
+
+The target variable, total_classes, is a count of the number of cases, which means we are making a count prediction. Standard regression techniques for this type of predictions include:
+
+1. poisson regression
+2. negative binomial regression
+
+Poisson regression fits according to the assumption that the mean and variance of the population distributiona are equal. When they aren't, specifically when the variance is much larger than the mean, the negative binomial approach is better. Why? It isn't magic. The negative binomial regression simply lifts the assumption that the population mean and variance are equal, allowing for a larger class of possible models. In fact, from this perspective, the Poisson distribution is but a special case of the negative binomial distribution
+
+Lets check for this:
+
+```{r}
+print("San Juan")
+cat("mean:", mean(sj_train_labels$total_cases), "\n")
+cat("var: ", var(sj_train_labels$total_cases), "\n")
+
+print("Iquitos")
+cat("mean: ", mean(iq_train_labels$total_cases), "\n")
+cat("var: ", var(iq_train_labels$total_cases,))
+```
+
+negative binomial regression then.
+
+```{r}
+ggplot(data = sj_train_labels,
+        aes(x = total_cases)) +
+  geom_histogram(alpha = 0.5, fill = "cornflowerblue") +
+  labs(title = "San Juan total cases") +
+  theme_minimal()
+
+ggplot(data = iq_train_labels,
+       aes(x = total_cases)) +
+  geom_histogram(alpha = .5, fill = "brown1") +
+  labs(title = "Iquitos total cases") +
+  theme_minimal()
+  
+```
+
+Next we need to select a subset of features that strongly correlate to total_cases to include in our regression. The first step of this is to join the dataframes to include total_cases with the features 
+
+```{r}
+sj_joined_df <- sj_train_features |>
+  left_join(sj_train_labels, by = "year_week")
+
+iq_joined_df <- iq_train_features |>
+  left_join(iq_train_labels, by = "year_week")
+```
+
+Lets draw a correlation heat map to see which features strongly correlate
+
+```{r}
+# correlation heat map for san juan
+library("corrplot")
+sj_correlations <- sj_joined_df |>
+  select(where(is.numeric), -year.x, -city.y, -year.y, -weekofyear.y)
+
+sj_correlations <- cor(sj_correlations)
+
+corrplot(sj_correlations,
+         method = "color",
+         type = "full",
+         tl.cex = 0.4,      
+         tl.col = "black",
+         cl.cex = 0.4,
+         diag = FALSE,
+         title = "San Juan Variable Correlations")
+```
+
+
+```{r}
+# correlation heat map for iquitos
+
+iq_correlations <- iq_joined_df |>
+  select(where(is.numeric), -year.x, -city.y, -year.y, -weekofyear.y)
+
+iq_correlations <- cor(iq_correlations)
+
+corrplot(iq_correlations,
+         method = "color",
+         type = "full",
+         tl.cex = 0.4,      
+         tl.col = "black",
+         cl.cex = 0.4,
+         diag = FALSE,
+         title = "Iquitos Variable Correlations")
+```
+
+Many of the temperature data are strongly correlated, which makes sense. However, not many of the total_cases correlations are strong :( Lets look at this data for 
+
+```{r}
+library(tidyverse)
+
+sj_total_correlations <- sj_correlations[ , "total_cases"]
+iq_total_correlations <- iq_correlations[ , "total_cases"]
+
+sj_cor_df <- enframe(sj_total_correlations, name = "feature", value = "correlation") |>
+  filter(feature != "total_cases") |>
+  filter(feature != "weekofyear.x")
+iq_cor_df <- enframe(iq_total_correlations, name = "feature", value = "correlation") |>
+  filter(feature != "total_cases") |>
+  filter(feature != "weekofyear.x")
+
+ggplot(data = sj_cor_df,
+       aes(x = correlation, y = reorder(feature, correlation))) +
+  geom_col(fill = "cornflowerblue") +
+  labs(title = "San Juan Total Cases Correlations")
+
+ggplot(data = iq_cor_df,
+       aes(x = correlation, y = reorder(feature, correlation))) +
+  geom_col(fill = "brown1") +
+  labs(title = "Iquitos Total Cases Correlations")
+```
+
+Some features stand out:
+
+1. humidity and dew point are the strongest features, suggesting wetter climates have greater spread
+2. as it may be expected to follow, the hotter the better
+3. however, it seems that precipitation does not seem to matter much
+
+Nonetheless, all of these are weak predictors so some "data wizardry" is needed... 
+
+We should start by limiting our benchmark to the features that seemingly are the best predictors. These seem to be:
+- station_avg_temp_c
+- station_min_temp_c
+- reanalysis_specific_humidity_g_per_kg
+- reanalysis_dew_point_temp_k
+
+Now lets reprocess this data and start to build our recipe :3
+
+```{r}
+# San Juan training data with selected features
+sj_train_data <- sj_joined_df |>
+  select(week_start_date, station_avg_temp_c, station_min_temp_c, reanalysis_specific_humidity_g_per_kg, reanalysis_dew_point_temp_k, total_cases)
+
+# Iquitos training data with selected features
+iq_train_data <- iq_joined_df |>
+  select(week_start_date, station_avg_temp_c, station_min_temp_c, reanalysis_specific_humidity_g_per_kg, reanalysis_dew_point_temp_k, total_cases)
+
+# splitting training and testing data for San Juan
+sj_index <- initial_time_split(sj_train_data, prop = .8)
+sj_training_data <- training(sj_index)
+sj_testing_data <- testing(sj_index)
+
+# splitting training and testing data for Iquitos
+iq_index <- initial_time_split(iq_train_data, prop = .8)
+iq_training_data <- training(iq_index)
+iq_testing_data <- testing(iq_index)
+```
+
+Building recipe
+
+```{r}
+# San Juan recipe
+sj_recipe <- recipe(total_cases ~., data = sj_training_data) |>
+  update_role(week_start_date, new_role = "id") |>
+  step_normalize(all_numeric_predictors())
+sj_prep <- prep(sj_recipe, training = sj_training_data)
+sj_train_baked <- bake(sj_prep, new_data = NULL) 
+sj_test_baked <- bake(sj_prep, new_data = sj_testing_data)
+
+# Iquitos recipe
+iq_recipe <- recipe(total_cases ~., data = iq_training_data) |>
+  step_normalize(all_numeric_predictors()) |>
+  update_role(week_start_date, new_role = "id")
+iq_prep <- prep(iq_recipe, training = iq_training_data)
+iq_train_baked <- bake(iq_prep, new_data = NULL) 
+iq_test_baked <- bake(iq_prep, new_data = iq_testing_data)
+```
+
+Create negative binomial model and train
+
+```{r}
+sj_nb <- MASS::glm.nb(total_cases ~. -week_start_date, data = sj_train_baked)
+iq_nb <- MASS::glm.nb(total_cases ~. -week_start_date, data = iq_train_baked)
+```
+
+Test the models by predicting new data
+
+```{r}
+sj_results <- sj_test_baked |>
+  mutate(.pred = predict(sj_nb, newdata = sj_test_baked, type = "response"))
+iq_results <- iq_test_baked |>
+  mutate(.pred = predict(iq_nb, newdata = iq_test_baked, type = "response"))
+```
+
+plot to compare
+
+```{r}
+# San Juan comparison
+ggplot(data = sj_results,
+       aes(x = week_start_date, y = .pred, col = "Predicted Cases")) +
+  geom_line() +
+  geom_line(aes(y = total_cases, col = "Actual Cases")) +
+  labs(title = "San Juan Dengue Predicted Cases vs. Actual Cases") +
+  theme_minimal()
+
+# Iquitos comparison
+ggplot(data = iq_results,
+       aes(x = week_start_date, y = .pred, col = "Predicted Cases")) +
+  geom_line() +
+  geom_line(aes(y = total_cases, col = "Actual Cases")) +
+  labs(title = "Iquitos Dengue Predicted Cases vs. Actual Cases") +
+  theme_minimal()
+```
+Lets now do this on the test set for submission!
+
+```{r}
+test_features_df <- read.csv("dengue_features_test.csv")
+submission_df <- read.csv("submission_format.csv")
+
+# fix NAs
+for (col in 1:ncol(test_features_df)) {
+  for (row in 2:nrow(test_features_df)) {
+    if (is.na(test_features_df[row, col])) {
+      test_features_df[row, col] <- test_features_df[row - 1, col]
+    }
+  }
+}
+
+#predict data
+
+sj_final <- test_features_df |> filter(city == "sj") |>
+  select("week_start_date", "station_avg_temp_c", "station_min_temp_c",
+          "reanalysis_specific_humidity_g_per_kg", "reanalysis_dew_point_temp_k")
+iq_final <- test_features_df |> filter(city == "iq") |>
+  select("week_start_date", "station_avg_temp_c", "station_min_temp_c",
+          "reanalysis_specific_humidity_g_per_kg", "reanalysis_dew_point_temp_k")
+
+sj_final_baked <- bake(sj_prep, new_data = sj_final)
+sj_final_baked <- sj_final_baked |>
+  mutate(week_start_date = as.Date(week_start_date))
+iq_final_baked <- bake(iq_prep, new_data = iq_final)
+iq_final_baked <- iq_final_baked |>
+  mutate(week_start_date = as.Date(week_start_date))
+
+sj_final_preds <- predict(sj_nb, newdata = sj_final_baked, type = "response")
+iq_final_preds <- predict(iq_nb, newdata = iq_final_baked, type = "response")
+
+sj_keys <- test_features_df |> filter(city == "sj") |> select(city, year, weekofyear)
+iq_keys <- test_features_df |> filter(city == "iq") |> select(city, year, weekofyear)
+
+sj_out <- sj_keys |> mutate(total_cases = sj_final_preds)
+iq_out <- iq_keys |> mutate(total_cases = iq_final_preds)
+
+final_preds <- bind_rows(sj_out, iq_out) |>
+  mutate(total_cases = round(total_cases))
+
+submission_df <- submission_df |>
+  select(-total_cases) |>
+  left_join(final_preds, by = c("city", "year", "weekofyear")) |>
+  group_by(city) |> 
+  mutate(week = row_number())
+
+write_csv(submission_df, "my_submission.csv")
+```
+
+```{r}
+ggplot(data = subset(submission_df, submission_df$city == "sj"),
+       aes(x = week, y = total_cases, col = "sj")) +
+  geom_line() +
+  geom_line(data = subset(submission_df, submission_df$city == "iq"), aes(col = "iq")) +
+  labs(title = "San Jan and Iquitos Predicted Cases") +
+  theme_minimal()
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
