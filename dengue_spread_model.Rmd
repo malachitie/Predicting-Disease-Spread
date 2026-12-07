@@ -1,3 +1,14 @@
+---
+title: "DengAI: Predicting Disease Spread"
+date: "2026-12-07"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+---
+
+
 ```{r}
 library("tidymodels")
 train_features <- read.csv("dengue_features_train.csv") |>
@@ -311,7 +322,6 @@ ggplot(data = subset(submission_df, submission_df$city == "sj"),
   labs(title = "San Jan and Iquitos Predicted Cases") +
   theme_minimal()
 ```
-
 
 
 
