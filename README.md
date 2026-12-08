@@ -35,7 +35,7 @@ Data can be accessed by registering for the [DrivenData competition](https://www
 
 ## Results
 
-This model received a Mean Absolute Error score of 25.8750, currently ranking this submission as #2866/16,897
+This model received a Mean Absolute Error score of 25.8750, currently ranking this submission as #2866/16,897 globally
 
 ## Acknowledgements
 
